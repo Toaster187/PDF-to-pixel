@@ -45,7 +45,6 @@ export type OutputPlan = {
 type PdfJs = typeof import('pdfjs-dist');
 
 let pdfJsPromise: Promise<PdfJs> | null = null;
-const localPdfUrls = new WeakMap<PDFDocumentProxy, string>();
 
 export async function getPdfJs(): Promise<PdfJs> {
   if (!pdfJsPromise) {
@@ -73,9 +72,10 @@ export async function openLocalPdf(
 ): Promise<PDFDocumentProxy> {
   const pdfjs = await getPdfJs();
   const assetBase = new URL('pdfjs/', window.location.href).toString();
-  const localUrl = URL.createObjectURL(file);
+  // Pass bytes directly: WebView2's local origin/CSP can reject blob fetches.
+  const data = new Uint8Array(await file.arrayBuffer());
   const loadingTask: PDFDocumentLoadingTask = pdfjs.getDocument({
-    url: localUrl,
+    data,
     cMapUrl: `${assetBase}cmaps/`,
     cMapPacked: true,
     iccUrl: `${assetBase}iccs/`,
@@ -107,24 +107,11 @@ export async function openLocalPdf(
     total: number;
   }) => onProgress?.(loaded, total || file.size);
 
-  try {
-    const pdf = await loadingTask.promise;
-    localPdfUrls.set(pdf, localUrl);
-    return pdf;
-  } catch (error) {
-    URL.revokeObjectURL(localUrl);
-    throw error;
-  }
+  return loadingTask.promise;
 }
 
 export async function closeLocalPdf(pdf: PDFDocumentProxy): Promise<void> {
-  const localUrl = localPdfUrls.get(pdf);
-  localPdfUrls.delete(pdf);
-  try {
-    await pdf.loadingTask.destroy();
-  } finally {
-    if (localUrl) URL.revokeObjectURL(localUrl);
-  }
+  await pdf.loadingTask.destroy();
 }
 
 function multiply(left: Matrix, right: Matrix): Matrix {

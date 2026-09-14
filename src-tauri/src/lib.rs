@@ -8,6 +8,8 @@ use std::{
 
 use serde::Serialize;
 use tauri::{ipc::InvokeBody, ipc::Request, State};
+mod native_render;
+pub use native_render::render_worker;
 
 struct ExportSession {
     writer: Option<BufWriter<File>>,
@@ -180,6 +182,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(ExportState::default())
+        .manage(native_render::NativeState::default())
         .invoke_handler(tauri::generate_handler![
             system_profile,
             read_pdf,
@@ -187,6 +190,9 @@ pub fn run() {
             write_export,
             finish_export,
             abort_export,
+            native_render::prepare_native,
+            native_render::render_native,
+            native_render::cancel_native,
         ])
         .run(tauri::generate_context!())
         .expect("PDF / PIXEL konnte nicht gestartet werden");
