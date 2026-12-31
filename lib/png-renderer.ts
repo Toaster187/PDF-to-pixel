@@ -1,10 +1,12 @@
-import { Zlib } from 'fflate';
 import type { PDFPageProxy } from 'pdfjs-dist';
 
+import { getDevicePerformanceProfile } from '@/lib/device-performance';
 import {
-  getDevicePerformanceProfile,
-  yieldToBrowser,
-} from '@/lib/device-performance';
+  crc32Update,
+  createPngEncoderCore,
+  type EncoderInbound,
+  type EncoderOutbound,
+} from '@/lib/png-encoder-core';
 
 export type RenderProgress = {
   ratio: number;
@@ -22,28 +24,9 @@ type RenderOptions = {
 
 type ChunkWriter = (chunk: Uint8Array) => Promise<void> | void;
 
-type PngCompressor = {
-  write: (chunk: Uint8Array) => Promise<void>;
-  finish: () => Promise<void>;
-  abort: (reason?: unknown) => Promise<void>;
-};
-
 const PNG_SIGNATURE = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
-const CRC_TABLE = new Uint32Array(256);
-
-for (let index = 0; index < 256; index += 1) {
-  let value = index;
-  for (let bit = 0; bit < 8; bit += 1) {
-    value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
-  }
-  CRC_TABLE[index] = value >>> 0;
-}
-
-function crc32(bytes: Uint8Array): number {
-  let crc = 0xffffffff;
-  for (const byte of bytes) crc = CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
-  return (crc ^ 0xffffffff) >>> 0;
-}
+// How many rendered tiles may wait for the encoder while the next one renders.
+const MAX_TILES_IN_FLIGHT = 1;
 
 function pngChunk(type: string, data: Uint8Array): Uint8Array {
   const typeBytes = new TextEncoder().encode(type);
@@ -52,14 +35,9 @@ function pngChunk(type: string, data: Uint8Array): Uint8Array {
   view.setUint32(0, data.length);
   chunk.set(typeBytes, 4);
   chunk.set(data, 8);
-  view.setUint32(data.length + 8, crc32(chunk.subarray(4, data.length + 8)));
+  const crc = crc32Update(0xffffffff, chunk.subarray(4, data.length + 8));
+  view.setUint32(data.length + 8, (crc ^ 0xffffffff) >>> 0);
   return chunk;
-}
-
-function copyToArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  return copy.buffer;
 }
 
 function makeHeader(width: number, height: number): Uint8Array {
@@ -82,76 +60,190 @@ function makePhysicalResolution(dpi: number): Uint8Array {
   return pngChunk('pHYs', data);
 }
 
-function throwIfAborted(signal?: AbortSignal) {
-  if (signal?.aborted)
-    throw new DOMException('Export abgebrochen', 'AbortError');
+function abortError() {
+  return new DOMException('Export abgebrochen', 'AbortError');
 }
 
-async function createNativeCompressor(
-  emit: ChunkWriter,
-): Promise<PngCompressor> {
-  const stream = new CompressionStream('deflate');
-  const writer = stream.writable.getWriter();
-  const reader = stream.readable.getReader();
-  const pump = (async () => {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) return;
-      if (value.byteLength) await emit(pngChunk('IDAT', value));
-    }
-  })();
+function throwIfAborted(signal?: AbortSignal) {
+  if (signal?.aborted) throw abortError();
+}
 
+/* ------------------------------------------------------------------ */
+/* Encoder transport: dedicated worker, or in-thread fallback          */
+/* ------------------------------------------------------------------ */
+
+type Transport = {
+  send: (message: EncoderInbound, transfer?: Transferable[]) => void;
+  setListener: (listener: (message: EncoderOutbound) => void) => void;
+  dispose: () => void;
+  reusable: boolean;
+};
+
+let sharedWorker: Worker | null = null;
+let workerUnavailable = false;
+
+function createWorkerTransport(): Transport | null {
+  if (workerUnavailable || typeof Worker === 'undefined') return null;
+  try {
+    sharedWorker ??= new Worker(
+      new URL('./png-encoder.worker.ts', import.meta.url),
+      { type: 'module', name: 'pdf-pixel-png-encoder' },
+    );
+  } catch {
+    workerUnavailable = true;
+    return null;
+  }
+  const worker = sharedWorker;
+  let listener: ((message: EncoderOutbound) => void) | null = null;
+  worker.onmessage = (event: MessageEvent<EncoderOutbound>) =>
+    listener?.(event.data);
+  worker.onerror = (event) => {
+    event.preventDefault();
+    listener?.({
+      type: 'error',
+      message: event.message || 'PNG-Worker ist abgestürzt.',
+    });
+  };
   return {
-    write: (chunk) => writer.write(chunk as Uint8Array<ArrayBuffer>),
-    finish: async () => {
-      await writer.close();
-      await pump;
+    send: (message, transfer) => worker.postMessage(message, transfer ?? []),
+    setListener: (next) => {
+      listener = next;
     },
-    abort: async (reason) => {
-      await writer.abort(reason).catch(() => undefined);
-      await pump.catch(() => undefined);
+    dispose: () => {
+      worker.onmessage = null;
+      worker.onerror = null;
     },
+    reusable: true,
   };
 }
 
-function createJavascriptCompressor(emit: ChunkWriter): PngCompressor {
-  let writeChain = Promise.resolve();
-  let callbackError: Error | null = null;
-  const compressor = new Zlib({ level: 1, mem: 8 }, (chunk) => {
-    if (!chunk.length) return;
-    const framed = pngChunk('IDAT', chunk);
-    writeChain = writeChain
-      .then(() => emit(framed))
-      .catch((error) => {
-        callbackError =
-          error instanceof Error ? error : new Error(String(error));
-      });
+function createInlineTransport(): Transport {
+  let listener: ((message: EncoderOutbound) => void) | null = null;
+  const core = createPngEncoderCore((message) => listener?.(message));
+  let queue = Promise.resolve();
+  return {
+    send: (message) => {
+      queue = queue.then(() => core.handle(message));
+    },
+    setListener: (next) => {
+      listener = next;
+    },
+    dispose: () => undefined,
+    reusable: false,
+  };
+}
+
+function terminateSharedWorker() {
+  sharedWorker?.terminate();
+  sharedWorker = null;
+}
+
+type EncoderClient = {
+  sendTile: (
+    tile: Omit<Extract<EncoderInbound, { type: 'tile' }>, 'type' | 'id'>,
+  ) => Promise<void>;
+  waitForCapacity: (limit: number) => Promise<void>;
+  finish: () => Promise<void>;
+  abort: () => void;
+};
+
+function createEncoderClient(
+  width: number,
+  nativeCompression: boolean,
+  writeChunk: ChunkWriter,
+): EncoderClient {
+  const transport = createWorkerTransport() ?? createInlineTransport();
+  const pendingAcks = new Map<number, () => void>();
+  let nextId = 0;
+  let failure: Error | null = null;
+  let writeChain: Promise<void> = Promise.resolve();
+  let finished: (() => void) | null = null;
+  let capacityWaiter: (() => void) | null = null;
+  let rejectAll: ((error: Error) => void)[] = [];
+
+  const fail = (error: Error) => {
+    if (failure) return;
+    failure = error;
+    for (const reject of rejectAll) reject(error);
+    rejectAll = [];
+  };
+
+  transport.setListener((message) => {
+    switch (message.type) {
+      case 'data': {
+        const bytes = new Uint8Array(message.bytes);
+        writeChain = writeChain
+          .then(() => (failure ? undefined : writeChunk(bytes)))
+          .catch((error: unknown) =>
+            fail(error instanceof Error ? error : new Error(String(error))),
+          );
+        return;
+      }
+      case 'ack': {
+        const resolve = pendingAcks.get(message.id);
+        pendingAcks.delete(message.id);
+        resolve?.();
+        capacityWaiter?.();
+        return;
+      }
+      case 'finished':
+        finished?.();
+        return;
+      case 'error':
+        fail(new Error(message.message));
+    }
   });
 
+  transport.send({ type: 'start', width, nativeCompression });
+
+  const guard = <T>(executor: (resolve: (value: T) => void) => void) =>
+    new Promise<T>((resolve, reject) => {
+      if (failure) {
+        reject(failure);
+        return;
+      }
+      rejectAll.push(reject);
+      executor(resolve);
+    });
+
   return {
-    write: async (chunk) => {
-      compressor.push(chunk, false);
-      await writeChain;
-      if (callbackError) throw callbackError;
+    sendTile: (tile) => {
+      if (failure) return Promise.reject(failure);
+      const id = nextId;
+      nextId += 1;
+      const ack = guard<void>((resolve) => pendingAcks.set(id, resolve));
+      ack.catch(() => undefined);
+      transport.send({ type: 'tile', id, ...tile }, [tile.rgba]);
+      return ack;
+    },
+    waitForCapacity: async (limit) => {
+      while (pendingAcks.size >= limit) {
+        await guard<void>((resolve) => {
+          capacityWaiter = () => {
+            capacityWaiter = null;
+            resolve();
+          };
+        });
+      }
+      // Surface write errors early instead of rendering more strips.
+      if (failure) throw failure;
     },
     finish: async () => {
-      compressor.push(new Uint8Array(0), true);
+      await guard<void>((resolve) => {
+        finished = resolve;
+        transport.send({ type: 'finish' });
+      });
       await writeChain;
-      if (callbackError) throw callbackError;
+      if (failure) throw failure;
+      transport.dispose();
     },
-    abort: async () => undefined,
+    abort: () => {
+      fail(abortError() as unknown as Error);
+      transport.dispose();
+      if (transport.reusable) terminateSharedWorker();
+      else transport.send({ type: 'abort' });
+    },
   };
-}
-
-async function createPngCompressor(emit: ChunkWriter): Promise<PngCompressor> {
-  if (getDevicePerformanceProfile().nativeCompression) {
-    try {
-      return await createNativeCompressor(emit);
-    } catch {
-      // Older WebViews can expose CompressionStream without supporting deflate.
-    }
-  }
-  return createJavascriptCompressor(emit);
 }
 
 function createProgressReporter(
@@ -165,6 +257,10 @@ function createProgressReporter(
     onProgress?.(progress);
   };
 }
+
+/* ------------------------------------------------------------------ */
+/* Rendering                                                           */
+/* ------------------------------------------------------------------ */
 
 export async function streamPageToPng(
   page: PDFPageProxy,
@@ -197,7 +293,6 @@ export async function streamPageToPng(
   const profile = getDevicePerformanceProfile();
   const viewport = page.getViewport({ scale });
   const report = createProgressReporter(onProgress);
-  const compressor = await createPngCompressor(writeChunk);
   const filteredRowBytes = rowBytes + 1;
   const overlap = 4;
   const maximumCoreSide = Math.max(1, profile.maxCanvasSide - overlap * 2);
@@ -206,6 +301,7 @@ export async function streamPageToPng(
     profile.maxCanvasSide,
     tileWidthLimit + overlap * 2,
   );
+  // Tall strips mean fewer full-page render passes, which dominate runtime.
   const heightForStripMemory = Math.max(
     1,
     Math.floor(profile.stripBudgetBytes / filteredRowBytes),
@@ -226,15 +322,18 @@ export async function streamPageToPng(
   if (!context)
     throw new Error('Die Browser-Zeichenfläche konnte nicht geöffnet werden.');
 
+  const encoder = createEncoderClient(
+    width,
+    profile.nativeCompression,
+    writeChunk,
+  );
+  const onAbort = () => encoder.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+
   try {
     for (let y = 0; y < height; y += coreStripHeight) {
       throwIfAborted(signal);
       const stripHeight = Math.min(coreStripHeight, height - y);
-      const filtered = new Uint8Array(filteredRowBytes * stripHeight);
-      const leftPixels = new Uint8Array(stripHeight * 3);
-      for (let row = 0; row < stripHeight; row += 1) {
-        filtered[row * filteredRowBytes] = 1; // PNG Sub filter
-      }
 
       for (let x = 0; x < width; x += tileWidthLimit) {
         throwIfAborted(signal);
@@ -245,8 +344,8 @@ export async function streamPageToPng(
         const renderBottom = Math.min(height, y + stripHeight + overlap);
         const renderWidth = renderRight - renderX;
         const renderHeight = renderBottom - renderY;
-        canvas.width = renderWidth;
-        canvas.height = renderHeight;
+        if (canvas.width !== renderWidth) canvas.width = renderWidth;
+        if (canvas.height !== renderHeight) canvas.height = renderHeight;
 
         const renderTask = page.render({
           canvas,
@@ -260,8 +359,7 @@ export async function streamPageToPng(
         try {
           await renderTask.promise;
         } catch (error) {
-          if (signal?.aborted)
-            throw new DOMException('Export abgebrochen', 'AbortError');
+          if (signal?.aborted) throw abortError();
           throw error;
         } finally {
           signal?.removeEventListener('abort', cancelRender);
@@ -275,60 +373,41 @@ export async function streamPageToPng(
           tileWidth,
           stripHeight,
         ).data;
-        for (let row = 0; row < stripHeight; row += 1) {
-          let source = row * tileWidth * 4;
-          let target = row * filteredRowBytes + 1 + x * 3;
-          const leftOffset = row * 3;
-          let leftRed = leftPixels[leftOffset];
-          let leftGreen = leftPixels[leftOffset + 1];
-          let leftBlue = leftPixels[leftOffset + 2];
 
-          for (let column = 0; column < tileWidth; column += 1) {
-            const red = rgba[source];
-            const green = rgba[source + 1];
-            const blue = rgba[source + 2];
-            filtered[target] = (red - leftRed + 256) & 0xff;
-            filtered[target + 1] = (green - leftGreen + 256) & 0xff;
-            filtered[target + 2] = (blue - leftBlue + 256) & 0xff;
-            leftRed = red;
-            leftGreen = green;
-            leftBlue = blue;
-            source += 4;
-            target += 3;
-          }
-
-          leftPixels[leftOffset] = leftRed;
-          leftPixels[leftOffset + 1] = leftGreen;
-          leftPixels[leftOffset + 2] = leftBlue;
-          if (row > 0 && row % 256 === 0) await yieldToBrowser();
-        }
+        // Do not let rendered tiles pile up faster than the encoder drains them.
+        await encoder.waitForCapacity(MAX_TILES_IN_FLIGHT);
+        throwIfAborted(signal);
+        void encoder
+          .sendTile({
+            rgba: rgba.buffer as ArrayBuffer,
+            x,
+            tileWidth,
+            rows: stripHeight,
+            stripStart: x === 0,
+            stripEnd: x + tileWidth >= width,
+          })
+          .catch(() => undefined);
 
         const tileProgress =
           (y + ((x + tileWidth) / width) * stripHeight) / height;
         report({
-          ratio: tileProgress * 0.96,
-          message: `Gerätebeschleunigtes Rendering · ${Math.round(tileProgress * 100)} %`,
+          ratio: tileProgress * 0.97,
+          message: `Rendern & Komprimieren parallel · ${Math.round(tileProgress * 100)} %`,
         });
-        await yieldToBrowser();
       }
-
-      throwIfAborted(signal);
-      await compressor.write(filtered);
-      const stripProgress = (y + stripHeight) / height;
-      report({
-        ratio: stripProgress * 0.98,
-        message: `PNG wird direkt komprimiert · ${Math.round(stripProgress * 100)} %`,
-      });
     }
 
     throwIfAborted(signal);
-    await compressor.finish();
+    report({ ratio: 0.98, message: 'PNG wird abgeschlossen …' }, true);
+    await encoder.finish();
+    throwIfAborted(signal);
     await writeChunk(pngChunk('IEND', new Uint8Array(0)));
     report({ ratio: 1, message: 'PNG ist fertig' }, true);
   } catch (error) {
-    await compressor.abort(error);
-    throw error;
+    encoder.abort();
+    throw signal?.aborted ? abortError() : error;
   } finally {
+    signal?.removeEventListener('abort', onAbort);
     canvas.width = 1;
     canvas.height = 1;
   }
@@ -340,7 +419,9 @@ export async function renderPageToPng(
 ): Promise<Blob> {
   const parts: BlobPart[] = [];
   await streamPageToPng(page, options, (chunk) => {
-    parts.push(copyToArrayBuffer(chunk));
+    const copy = new Uint8Array(chunk.byteLength);
+    copy.set(chunk);
+    parts.push(copy.buffer);
   });
   return new Blob(parts, { type: 'image/png' });
 }
